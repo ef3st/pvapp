@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "pvapp"
-version = "0.1.0"
+version = "1.0.0"
 description = "An academic PV systems & grids simulator based on pvlib and pandapower with a Streamlit GUI."
 authors = ["Lorenzo Pepa <pepalorenzo.work@gmail.com>"]
 packages = [{ include = "pvapp", from = "src" }]
