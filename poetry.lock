@@ -5593,4 +5593,4 @@ test = ["pytest"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.12,<3.13"
-content-hash = "15436fbe8ef54fff8a08830ac3099e634ec7bc5fe551fd5700b7c004b5af38cd"
+content-hash = "10fdc13d2a87731aa9410f5a6cc4ae146bc242e6b7847f9585541889c4077378"

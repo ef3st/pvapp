@@ -276,8 +276,9 @@ def write_to_developer(
 
     if st.button("✍️ Write to developer", type="secondary"):
         # st.session_state.show_feedback = True
-        st.error("The feedback form is not included in this distribution. Please, contact pepa.lorenzo.01@gmail.com")
-        
+        st.error(
+            "The feedback form is not included in this distribution. Please, contact pepa.lorenzo.01@gmail.com"
+        )
 
     if hasattr(st, "dialog"):
 
