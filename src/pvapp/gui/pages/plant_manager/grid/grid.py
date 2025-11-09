@@ -32,6 +32,7 @@ from backend.pandapower_network.pvnetwork import (
 from tools.logger import get_logger
 import pandas as pd
 from analysis.plantanalyser import PlantAnalyser
+from analysis.networkanalyser import NetworkAnalyser
 import pydeck as pdk
 from ....utils.plots import plots
 
@@ -644,41 +645,56 @@ class GridManager(Page):
         return changed
 
     def render_analysis(self):
-        path: Path = self.grid_file.parent / "simulation.csv"
-        if path.exists():
-            kwargs, meta = build_sac_tree_from_bus_df(
-                self.grid.summarize_buses(),
-                bus_name_col="name",
-                elements_col="elements",
-                net=self.grid.net,
-                childrend_disabled=False,
-                with_meta=True,
-            )
-            selected = sac.tree(key="analysis_tree", **kwargs)
-            picked = resolve_tree_selection(
-                selected, meta, return_index=kwargs["return_index"]
-            )
-            if picked:
-                etype, eid = picked
-                # st.write(f"Selected: {etype} #{eid}")
-                analyser = PlantAnalyser(self.grid_file.parent)
-                periodic_report: pd.DataFrame = analyser.periodic_report(
-                    etype=etype, idx=eid
+        
+        index = sac.steps(
+            items=[
+                sac.StepsItem(title='Elements', subtitle='specific analysis', description='select a grid element'),
+                sac.StepsItem(title='Grid', subtitle='Complex Network analyser', description='use CNA to study the grid'),
+                sac.StepsItem(title='Comparison', subtitle='CNA among different setup', description='find the best solution',disabled=True),
+            ], dot=True, return_index=True, index= 1
+        )
+        if index == 0:
+            path: Path = self.grid_file.parent / "simulation.csv"
+            if path.exists():
+                kwargs, meta = build_sac_tree_from_bus_df(
+                    self.grid.summarize_buses(),
+                    bus_name_col="name",
+                    elements_col="elements",
+                    net=self.grid.net,
+                    childrend_disabled=False,
+                    with_meta=True,
                 )
-                if periodic_report is None or periodic_report.empty:
-                    st.warning("No data available for the selected element")
+                selected = sac.tree(key="analysis_tree", **kwargs)
+                picked = resolve_tree_selection(
+                    selected, meta, return_index=kwargs["return_index"]
+                )
+                if picked:
+                    etype, eid = picked
+                    # st.write(f"Selected: {etype} #{eid}")
+                    analyser = PlantAnalyser(self.grid_file.parent)
+                    periodic_report: pd.DataFrame = analyser.periodic_report(
+                        etype=etype, idx=eid
+                    )
+                    if periodic_report is None or periodic_report.empty:
+                        st.warning("No data available for the selected element")
+                    else:
+                        plots.seasonal_plot(periodic_report, "plant_performance")
+                    numeric = analyser.numeric_dataframe(etype=etype, idx=eid)
+                    if numeric is None or numeric.empty:
+                        st.warning("No numeric data available for the selected element")
+                    else:
+                        plots.time_plot(numeric, page="plant_performance")
                 else:
-                    plots.seasonal_plot(periodic_report, "plant_performance")
-                numeric = analyser.numeric_dataframe(etype=etype, idx=eid)
-                if numeric is None or numeric.empty:
-                    st.warning("No numeric data available for the selected element")
-                else:
-                    plots.time_plot(numeric, page="plant_performance")
-            else:
-                st.write("No valid selection")
+                    st.write("No valid selection")
 
+            else:
+                st.warning("⚠️ Simulation not performed")
         else:
-            st.warning("⚠️ Simulation not performed")
+            netanalyser = NetworkAnalyser(self.grid.net)
+            # st.warning("Not performed yet")
+            st.dataframe(netanalyser.graph_summary())
+            st.dataframe(netanalyser.edges_frame())
+            st.dataframe(netanalyser.nodes_frame())
 
     def render_data(self):
         path: Path = self.grid_file.parent / "simulation.csv"
@@ -692,16 +708,72 @@ class GridManager(Page):
     # *                      SUMMARIES
     # * =========================================================
     def get_scheme(self):
-        import pandapower.plotting.plotly as pplotly
+        # import pandapower.plotting.plotly as pplotly
 
-        fig = pplotly.simple_plotly(
-            self.grid.net,
-            on_map=False,
-            respect_switches=True,
-            showlegend=True,
-            auto_open=False,
+        # fig = pplotly.simple_plotly(
+        #     self.grid.net,
+        #     on_map=False,
+        #     respect_switches=True,
+        #     showlegend=True,
+        #     auto_open=False,
+        # )
+        # st.plotly_chart(fig)
+        import plotly.graph_objects as go
+        # from analysis.networkanalyser import NetworkAnalyser
+        import networkx as nx
+        G = NetworkAnalyser(self.grid.net)._simple_graph()
+        # Archi
+        pos = nx.spring_layout(G, seed=42)
+
+        # Traccia archi
+        edge_x, edge_y = [], []
+        for edge in G.edges():
+            x0, y0 = pos[edge[0]]
+            x1, y1 = pos[edge[1]]
+            edge_x += [x0, x1, None]
+            edge_y += [y0, y1, None]
+
+        edge_trace = go.Scatter(
+            x=edge_x,
+            y=edge_y,
+            line=dict(width=1, color='#888'),
+            hoverinfo='none',
+            mode='lines'
         )
-        st.plotly_chart(fig)
+
+        # Traccia nodi (con nomi)
+        node_x = [pos[node][0] for node in G.nodes()]
+        node_y = [pos[node][1] for node in G.nodes()]
+        node_names = list(G.nodes())
+
+        node_trace = go.Scatter(
+            x=node_x,
+            y=node_y,
+            mode='markers+text',          # Mostra punti e testo
+            text=node_names,              # Etichette testuali
+            textposition="top center",    # Posizione del testo
+            hoverinfo='text',             # Mostra testo al passaggio
+            marker=dict(
+                size=15,
+                color='lightblue',
+                line=dict(width=2, color='darkblue')
+            )
+        )
+
+        # Costruisci figura
+        fig = go.Figure(data=[edge_trace, node_trace])
+        fig.update_layout(
+            title_text="🔌 Power Network Graph",
+            title_font_size=18,
+            showlegend=False,
+            hovermode='closest',
+            margin=dict(b=0, l=0, r=0, t=40),
+            xaxis=dict(showgrid=False, zeroline=False, visible=False),
+            yaxis=dict(showgrid=False, zeroline=False, visible=False)
+        )
+
+        # Mostra in Streamlit
+        st.plotly_chart(fig, use_container_width=True)
 
     def get_description(self) -> None:
         """Show a compact textual resume of the grid."""
