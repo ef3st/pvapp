@@ -5,6 +5,11 @@ import pandas as pd
 from pandapower import pandapowerNet
 import pandapower.topology as top
 from tools.logger import get_logger
+import streamlit as st
+import numpy as np
+import networkx as nx
+import plotly.graph_objects as go
+import plotly.express as px
 
 
 class NetworkAnalyser:
@@ -22,7 +27,9 @@ class NetworkAnalyser:
     # * =========================================================
     # *                      LIFECYCLE
     # * =========================================================
-    def __init__(self, grid: pandapowerNet, respect_switch: bool = True) -> None:
+    def __init__(
+        self, grid: pandapowerNet, respect_switch: bool = True, extended: bool = False
+    ) -> None:
         """
         Load network simulation results from `network_simulation.csv` exported by `NetworkSimulationResults`.
 
@@ -37,9 +44,285 @@ class NetworkAnalyser:
             )
             raise TypeError
         self.grid: nx.Graph = grid
-        self.graph: Optional[nx.Graph] = top.create_nxgraph(
-            self.grid, respect_switches=respect_switch
-        )
+        if extended:
+            self.graph: Optional[nx.Graph] = self.create_extended_graph(
+                self.grid, respect_switches=respect_switch
+            )
+        else:
+            self.graph: Optional[nx.Graph] = top.create_nxgraph(
+                self.grid, respect_switches=respect_switch
+            )
+
+    def create_extended_graph(
+        self,
+        net,
+        *,
+        respect_switches: bool = True,
+        keep_bus_bus_edges: bool = True,
+        add_element_nodes_for_2w: bool = False,
+        add_element_nodes_for_3w: bool = False,
+        element_node_prefix: Optional[str] = None,
+    ) -> nx.Graph:
+        """
+        Build a bipartite-like NetworkX graph that includes:
+          - Bus nodes
+          - Element nodes (gen, sgen, load, storage, shunt, ward/xward, motor, ext_grid, etc.)
+          - Two-terminal elements (line, trafo, impedance, dcline, ...), optionally as nodes
+          - Three-winding transformers (trafo3w), optionally as nodes
+          - Switches as separate nodes, linked to what they connect (bus↔bus, bus↔line/trafo/trafo3w)
+
+        Parameters
+        ----------
+        net : pandapowerNet
+            The pandapower network.
+        respect_switches : bool, default True
+            If True, ignores edges “opened” by switches when also creating bus↔bus edges from elements.
+            (Same semantics as pandapower.topology.create_nxgraph(..., respect_switches=True))
+        keep_bus_bus_edges : bool, default True
+            If True, keep direct bus↔bus edges for 2-terminal elements (line/trafo/impedance/dcline).
+            If False, represent these elements only as element nodes connected to their terminal buses.
+        add_element_nodes_for_2w : bool, default True
+            If True, add an element node for two-terminal elements (in addition to optional bus↔bus edge).
+        add_element_nodes_for_3w : bool, default True
+            If True, add a node for trafo3w and connect to hv/mv/lv buses.
+        element_node_prefix : str or None
+            Optional prefix for element node names, e.g. "el_". If None, uses "<etype>_<idx>".
+
+        Returns
+        -------
+        G : nx.Graph
+            Graph with buses and elements as nodes. Nodes have attribute `type`: "bus" or the element table name.
+            Element nodes also carry the row attributes (subset) copied from pandapower tables where meaningful.
+        """
+        G = nx.Graph()
+
+        # -----------------------------
+        # Helper: safe node naming
+        # -----------------------------
+        def el_node_id(etype: str, idx: int) -> str:
+            return (
+                f"{element_node_prefix}{etype}_{idx}"
+                if element_node_prefix
+                else f"{etype}_{idx}"
+            )
+
+        # -----------------------------
+        # 0) Add BUS nodes (always)
+        # -----------------------------
+        if "bus" in net and len(net.bus):
+            for b_idx, row in net.bus.iterrows():
+                G.add_node(int(b_idx), type="bus")
+        else:
+            # If there are no buses, return empty graph
+            return G
+
+        # -----------------------------
+        # 1) One-terminal elements: link to 'bus'
+        #    (gen, sgen, load, storage, shunt, ward, xward, motor, ext_grid, etc.)
+        # -----------------------------
+        one_terminal_candidates: Iterable[str] = [
+            "gen",
+            "sgen",
+            "load",
+            "storage",
+            "shunt",
+            "ward",
+            "xward",
+            "motor",
+            "ext_grid",
+            # Optional / less common tables; added if present & have 'bus'
+            "asymmetric_load",
+            "asymmetric_sgen",
+            "const_shunt",  # if used in some projects
+        ]
+        for etype in one_terminal_candidates:
+            if etype in net and len(net[etype]) and ("bus" in net[etype].columns):
+                for idx, row in net[etype].iterrows():
+                    b = int(row["bus"])
+                    if b not in G:  # bus might be decommissioned or filtered
+                        continue
+                    n = el_node_id(etype, int(idx))
+                    G.add_node(n, type=etype)
+                    G.add_edge(n, b)
+
+        # -----------------------------
+        # 2) Two-terminal elements:
+        #    line(from_bus,to_bus), impedance(from_bus,to_bus), dcline/from_to,
+        #    trafo(hv_bus, lv_bus)
+        # -----------------------------
+        # (a) Generic handler for tables with 'from_bus' and 'to_bus'
+        for etype in ("line", "impedance", "dcline"):
+            if (
+                etype in net
+                and len(net[etype])
+                and {"from_bus", "to_bus"}.issubset(net[etype].columns)
+            ):
+                tab = net[etype]
+                for idx, row in tab.iterrows():
+                    fb, tb = int(row["from_bus"]), int(row["to_bus"])
+                    if fb not in G or tb not in G:
+                        continue
+
+                    # Optionally add direct bus-bus edge (respecting switches if needed)
+                    if keep_bus_bus_edges:
+                        # If you want strict respect_switches, you would need to check net.switch as well.
+                        # Here we keep it simple: if respect_switches is True and there is an open switch on this element,
+                        # we skip the bus-bus edge. Otherwise we add it.
+                        if respect_switches and "switch" in net and len(net.switch):
+                            # For lines, switches may open the connection: et='l' and element=idx
+                            is_open = any(
+                                (
+                                    srow["et"] == "l"
+                                    and int(srow["element"]) == int(idx)
+                                    and bool(srow.get("closed", True)) is False
+                                )
+                                for _, srow in net.switch.iterrows()
+                            )
+                            if not is_open:
+                                G.add_edge(fb, tb)
+                        else:
+                            G.add_edge(fb, tb)
+
+                    # Optionally add the element node
+                    if add_element_nodes_for_2w:
+                        n = el_node_id(etype, int(idx))
+                        G.add_node(n, type=etype)
+                        G.add_edge(n, fb)
+                        G.add_edge(n, tb)
+
+        # (b) Two-winding transformers (hv_bus, lv_bus)
+        etype = "trafo"
+        if (
+            etype in net
+            and len(net[etype])
+            and {"hv_bus", "lv_bus"}.issubset(net[etype].columns)
+        ):
+            for idx, row in net[etype].iterrows():
+                hb, lb = int(row["hv_bus"]), int(row["lv_bus"])
+                if hb not in G or lb not in G:
+                    continue
+
+                if keep_bus_bus_edges:
+                    if respect_switches and "switch" in net and len(net.switch):
+                        # For transformers: et='t'
+                        is_open = any(
+                            (
+                                srow["et"] == "t"
+                                and int(srow["element"]) == int(idx)
+                                and bool(srow.get("closed", True)) is False
+                            )
+                            for _, srow in net.switch.iterrows()
+                        )
+                        if not is_open:
+                            G.add_edge(hb, lb)
+                    else:
+                        G.add_edge(hb, lb)
+
+                if add_element_nodes_for_2w:
+                    n = el_node_id(etype, int(idx))
+                    G.add_node(n, type=etype)
+                    G.add_edge(n, hb)
+                    G.add_edge(n, lb)
+
+        # -----------------------------
+        # 3) Three-winding transformers: trafo3w(hv_bus, mv_bus, lv_bus)
+        # -----------------------------
+        etype = "trafo3w"
+        if (
+            etype in net
+            and len(net[etype])
+            and {"hv_bus", "mv_bus", "lv_bus"}.issubset(net[etype].columns)
+        ):
+            for idx, row in net[etype].iterrows():
+                hb, mb, lb = int(row["hv_bus"]), int(row["mv_bus"]), int(row["lv_bus"])
+                for b in (hb, mb, lb):
+                    if b not in G:
+                        break
+                else:
+                    # optional: directly connect buses (a triangle) or not
+                    if keep_bus_bus_edges:
+                        # Respect switches? For trafo3w, pandapower encodes switches with et='t3'
+                        if respect_switches and "switch" in net and len(net.switch):
+                            # If any relevant switch is open, we avoid adding direct bus-bus edges.
+                            is_any_open = any(
+                                (
+                                    srow["et"] == "t3"
+                                    and int(srow["element"]) == int(idx)
+                                    and bool(srow.get("closed", True)) is False
+                                )
+                                for _, srow in net.switch.iterrows()
+                            )
+                            if not is_any_open:
+                                G.add_edge(hb, mb)
+                                G.add_edge(mb, lb)
+                                G.add_edge(hb, lb)
+                        else:
+                            G.add_edge(hb, mb)
+                            G.add_edge(mb, lb)
+                            G.add_edge(hb, lb)
+
+                    if add_element_nodes_for_3w:
+                        n = el_node_id(etype, int(idx))
+                        G.add_node(n, type=etype)
+                        G.add_edge(n, hb)
+                        G.add_edge(n, mb)
+                        G.add_edge(n, lb)
+
+        # -----------------------------
+        # 4) SWITCH as nodes (bus↔bus, bus↔line/trafo/trafo3w)
+        #    net.switch has columns: bus, element, et in {'b','l','t','t3'}
+        # -----------------------------
+        if "switch" in net and len(net.switch):
+            for sidx, srow in net.switch.iterrows():
+                sw_closed = bool(srow.get("closed", True))
+                et = srow.get("et", None)
+                bus = int(srow["bus"])
+                sw_node = el_node_id("switch", int(sidx))
+                G.add_node(
+                    sw_node,
+                    type="switch",
+                    closed=sw_closed,
+                    et=str(et) if et is not None else None,
+                )
+
+                if et == "b":
+                    # Bus-Bus switch: element is the other bus id
+                    other_bus = int(srow["element"])
+                    if bus in G and other_bus in G:
+                        G.add_edge(sw_node, bus)
+                        G.add_edge(sw_node, other_bus)
+                        # Optionally add a direct bus-bus edge if closed
+                        if sw_closed and keep_bus_bus_edges:
+                            G.add_edge(bus, other_bus)
+
+                elif et == "l":
+                    # Switch on a line: connect to bus and (optionally) the line node if exists
+                    line_id = int(srow["element"])
+                    G.add_edge(sw_node, bus)
+                    # If we created the line element node, link to it
+                    line_node = el_node_id("line", line_id)
+                    if line_node in G:
+                        G.add_edge(sw_node, line_node)
+
+                elif et == "t":
+                    trafo_id = int(srow["element"])
+                    G.add_edge(sw_node, bus)
+                    trafo_node = el_node_id("trafo", trafo_id)
+                    if trafo_node in G:
+                        G.add_edge(sw_node, trafo_node)
+
+                elif et == "t3":
+                    t3_id = int(srow["element"])
+                    G.add_edge(sw_node, bus)
+                    t3_node = el_node_id("trafo3w", t3_id)
+                    if t3_node in G:
+                        G.add_edge(sw_node, t3_node)
+                else:
+                    # Unknown 'et' → at least connect to the bus
+                    if bus in G:
+                        G.add_edge(sw_node, bus)
+
+        return G
 
     # ---------------------------------------------------------
     # Internal helper: return a simple graph view when needed
@@ -405,3 +688,117 @@ class NetworkAnalyser:
 
         df = pd.DataFrame(rows).set_index(["u", "v"])
         return df
+
+    # * =========================================================
+    # *                      PLOTS
+    # * =========================================================
+    def fig_degree_distribution(self, loglog_ccdf=True, title="Degree distribution"):
+        G = self.graph
+        deg = np.array([d for n, d in G.degree()])
+        hist = np.bincount(deg)
+        k_vals = np.arange(len(hist))
+        pdf = hist / hist.sum()
+
+        if loglog_ccdf:
+            # CCDF: P(K>=k)
+            ccdf = 1 - np.cumsum(pdf)
+            fig = go.Figure()
+            fig.add_scatter(x=k_vals[1:], y=ccdf[1:], mode="markers")
+            fig.update_xaxes(type="log")
+            fig.update_yaxes(type="log")
+            fig.update_layout(
+                title=dict(text=f"{title} (CCDF log-log)", x=0.5),
+                xaxis_title="k",
+                yaxis_title="P(K ≥ k)",
+            )
+            return fig
+        else:
+            fig = px.bar(x=k_vals, y=pdf, labels={"x": "k", "y": "P(K=k)"}, title=title)
+            return fig
+
+    def fig_degree_vs_betweenness(self, title="Degree vs Betweenness"):
+        G = self.graph
+        deg = dict(G.degree())
+        btw = nx.betweenness_centrality(G, normalized=True)
+        x = [deg[n] for n in G.nodes()]
+        y = [btw[n] for n in G.nodes()]
+        hover = [f"{n}<br>deg={deg[n]}<br>btw={btw[n]:.3f}" for n in G.nodes()]
+
+        fig = go.Figure()
+        fig.add_scatter(
+            x=x,
+            y=y,
+            mode="markers+text",
+            text=[str(n) for n in G.nodes()],
+            textposition="top center",
+            hovertext=hover,
+            hoverinfo="text",
+        )
+        fig.update_layout(
+            title=dict(text=title, x=0.5),
+            xaxis_title="Degree k",
+            yaxis_title="Betweenness centrality",
+        )
+        return fig
+
+    def fig_adjacency_heatmap(self, title="Adjacency matrix"):
+        G = self.graph
+        nodes = list(G.nodes())
+        A = nx.to_numpy_array(G, nodelist=nodes, dtype=float)
+        fig = px.imshow(
+            A,
+            color_continuous_scale="Viridis",
+            labels=dict(color="A[i,j]"),
+            title=None,  # Eviti di mettere il titolo qui, lo imposti nel layout
+        )
+        fig.update_layout(
+            title=dict(text=title, x=0.5, xanchor="center"),
+            xaxis_title="node",
+            yaxis_title="node",
+        )
+        fig.update_xaxes(
+            tickmode="array",
+            tickvals=list(range(len(nodes))),
+            ticktext=[str(n) for n in nodes],
+        )
+        fig.update_yaxes(
+            tickmode="array",
+            tickvals=list(range(len(nodes))),
+            ticktext=[str(n) for n in nodes],
+        )
+        return fig
+
+    def fig_distance_heatmap(self, title="Shortest-path distance"):
+        G = self.graph
+        if not nx.is_connected(G):
+            Gc = max(nx.connected_components(G), key=len)
+            H = G.subgraph(Gc).copy()
+        else:
+            H = G
+
+        nodes = list(H.nodes())
+        dist = dict(nx.all_pairs_shortest_path_length(H))
+        D = np.array([[dist[i][j] for j in nodes] for i in nodes], dtype=float)
+
+        fig = px.imshow(
+            D,
+            color_continuous_scale="Plasma",
+            labels=dict(color="dist(i,j)"),
+            title=None,
+        )
+        fig.update_layout(
+            title=dict(text=title, x=0.5, xanchor="center"),
+            xaxis_title="node",
+            yaxis_title="node",
+        )
+        fig.update_xaxes(
+            tickmode="array",
+            tickvals=list(range(len(nodes))),
+            ticktext=[str(n) for n in nodes],
+        )
+        fig.update_yaxes(
+            tickmode="array",
+            tickvals=list(range(len(nodes))),
+            ticktext=[str(n) for n in nodes],
+        )
+        return fig

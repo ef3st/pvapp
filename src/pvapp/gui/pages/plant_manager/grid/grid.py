@@ -645,13 +645,28 @@ class GridManager(Page):
         return changed
 
     def render_analysis(self):
-        
+
         index = sac.steps(
             items=[
-                sac.StepsItem(title='Elements', subtitle='specific analysis', description='select a grid element'),
-                sac.StepsItem(title='Grid', subtitle='Complex Network analyser', description='use CNA to study the grid'),
-                sac.StepsItem(title='Comparison', subtitle='CNA among different setup', description='find the best solution',disabled=True),
-            ], dot=True, return_index=True, index= 1
+                sac.StepsItem(
+                    title="Elements",
+                    subtitle="specific analysis",
+                    description="select a grid element",
+                ),
+                sac.StepsItem(
+                    title="Grid",
+                    subtitle="Complex Network analyser",
+                    description="use CNA to study the grid",
+                ),
+                sac.StepsItem(
+                    title="Time & Faults",
+                    subtitle="CNA in different times and fault situations",
+                    description="check the grid status in different status",
+                ),
+            ],
+            dot=True,
+            return_index=True,
+            index=1,
         )
         if index == 0:
             path: Path = self.grid_file.parent / "simulation.csv"
@@ -689,12 +704,70 @@ class GridManager(Page):
 
             else:
                 st.warning("⚠️ Simulation not performed")
-        else:
-            netanalyser = NetworkAnalyser(self.grid.net)
+        elif index == 1:
+            include_elements = st.toggle("Include elements as nodes", value=False)
+            netanalyser = NetworkAnalyser(self.grid.net, extended=include_elements)
             # st.warning("Not performed yet")
-            st.dataframe(netanalyser.graph_summary())
-            st.dataframe(netanalyser.edges_frame())
-            st.dataframe(netanalyser.nodes_frame())
+            with st.expander(" ", expanded=True):
+                self.grid_summary(netanalyser)
+            if not include_elements:
+                divs = st.columns([2, 3])
+                with divs[0].expander(" ", expanded=True):
+                    sac.divider(
+                        label="Edge frame",
+                        icon=sac.BsIcon(name="arrow-left-right", size=20),
+                        align="center",
+                        size="md",
+                        color="orange",
+                    )
+                    st.dataframe(netanalyser.edges_frame())
+                with divs[1].expander(" ", expanded=True):
+                    sac.divider(
+                        label="Nodes frame",
+                        icon=sac.BsIcon(name="crosshair", size=20),
+                        align="center",
+                        size="md",
+                        color="orange",
+                    )
+                    st.dataframe(netanalyser.nodes_frame())
+
+            sac.divider(
+                label="Graphs",
+                icon=sac.BsIcon(name="file-bar-graph", size=20),
+                align="center",
+                size="md",
+                color="orange",
+            )
+            graph = sac.segmented(
+                items=[
+                    sac.SegmentedItem(label="grade histo", icon="bar-chart-fill"),
+                    sac.SegmentedItem(label="CCDF log-log", icon="graph-up"),
+                ],
+                label=" ",
+                align="center",
+                return_index=True,
+                color="orange",
+                index=0,
+            )
+            st.plotly_chart(
+                netanalyser.fig_degree_distribution(loglog_ccdf=bool(graph)),
+                use_container_width=True,
+            )
+            st.divider()
+            st.plotly_chart(
+                netanalyser.fig_degree_vs_betweenness(), use_container_width=True
+            )
+            st.divider()
+            cols = st.columns(2)
+            cols[0].plotly_chart(
+                netanalyser.fig_adjacency_heatmap(), use_container_width=True
+            )
+            cols[1].plotly_chart(
+                netanalyser.fig_distance_heatmap(), use_container_width=True
+            )
+
+        else:
+            st.warning("Not implemented yet")
 
     def render_data(self):
         path: Path = self.grid_file.parent / "simulation.csv"
@@ -719,9 +792,11 @@ class GridManager(Page):
         # )
         # st.plotly_chart(fig)
         import plotly.graph_objects as go
+
         # from analysis.networkanalyser import NetworkAnalyser
         import networkx as nx
-        G = NetworkAnalyser(self.grid.net)._simple_graph()
+
+        G = NetworkAnalyser(self.grid.net, extended=True)._simple_graph()
         # Archi
         pos = nx.spring_layout(G, seed=42)
 
@@ -736,9 +811,9 @@ class GridManager(Page):
         edge_trace = go.Scatter(
             x=edge_x,
             y=edge_y,
-            line=dict(width=1, color='#888'),
-            hoverinfo='none',
-            mode='lines'
+            line=dict(width=1, color="#888"),
+            hoverinfo="none",
+            mode="lines",
         )
 
         # Traccia nodi (con nomi)
@@ -749,15 +824,13 @@ class GridManager(Page):
         node_trace = go.Scatter(
             x=node_x,
             y=node_y,
-            mode='markers+text',          # Mostra punti e testo
-            text=node_names,              # Etichette testuali
-            textposition="top center",    # Posizione del testo
-            hoverinfo='text',             # Mostra testo al passaggio
+            mode="markers+text",  # Mostra punti e testo
+            text=node_names,  # Etichette testuali
+            textposition="top center",  # Posizione del testo
+            hoverinfo="text",  # Mostra testo al passaggio
             marker=dict(
-                size=15,
-                color='lightblue',
-                line=dict(width=2, color='darkblue')
-            )
+                size=15, color="lightblue", line=dict(width=2, color="darkblue")
+            ),
         )
 
         # Costruisci figura
@@ -766,10 +839,10 @@ class GridManager(Page):
             title_text="🔌 Power Network Graph",
             title_font_size=18,
             showlegend=False,
-            hovermode='closest',
+            hovermode="closest",
             margin=dict(b=0, l=0, r=0, t=40),
             xaxis=dict(showgrid=False, zeroline=False, visible=False),
-            yaxis=dict(showgrid=False, zeroline=False, visible=False)
+            yaxis=dict(showgrid=False, zeroline=False, visible=False),
         )
 
         # Mostra in Streamlit
@@ -784,6 +857,268 @@ class GridManager(Page):
             label_visibility="collapsed",
             disabled=True,
             height=153,
+        )
+
+    def grid_summary(self, netanalyser: NetworkAnalyser) -> None:
+        """Show a tabular summary of the grid elements."""
+        import streamlit as st
+        import streamlit_antd_components as sac
+
+        # Centralized descriptions
+        METRIC_INFO = {
+            "n_nodes": "Number of nodes (|V|) in the graph.",
+            "n_edges": "Number of edges (|E|) in the graph.",
+            "n_components": "Number of connected components. 1 means the graph is fully connected.",
+            "is_directed": "Whether edges are directed (u→v ≠ v→u).",
+            "is_multigraph": "Whether multiple parallel edges between the same nodes are allowed.",
+            "is_connected": "True if every pair of nodes is mutually reachable (single connected component).",
+            "density": "Edge density: fraction of present edges over all possible edges (undirected: 2E / N(N−1)).",
+            "avg_degree": "Average node degree: ⟨k⟩ = 2E / N (undirected).",
+            "assortativity_degree": "Degree assortativity coefficient (−1..1): correlation between degrees of linked nodes.",
+            "avg_clustering": "Average local clustering coefficient (0..1): triangle density around nodes.",
+            "transitivity": "Global clustering (0..1): 3×#triangles / #connected triplets.",
+            "avg_shortest_path": "Average shortest-path length between all node pairs (connected graph).",
+            "diameter": "Graph diameter: the longest shortest-path length between any two nodes.",
+            "global_efficiency": "Average of 1/d(i,j) over all pairs (0..1): higher means shorter paths on average.",
+            "algebraic_connectivity": "Second-smallest Laplacian eigenvalue (Fiedler value). 0 if disconnected; higher -> more robust.",
+            "node_connectivity": "Minimum number of nodes whose removal disconnects the graph.",
+            "edge_connectivity": "Minimum number of edges whose removal disconnects the graph.",
+            "centrality_degree_avg": "Mean degree centrality (0..1): k/(N−1) averaged over nodes.",
+            "centrality_betweenness_avg": "Mean betweenness centrality (0..1): fraction of shortest paths that pass through a node.",
+            "centrality_closeness_avg": "Mean closeness centrality (0..1): inverse of average distance to all other nodes.",
+            "centrality_eigenvector_avg": "Mean eigenvector centrality (0..1): importance from connections to important nodes.",
+            "features_group": "Structural flags of the graph.",
+        }
+
+        sac.divider(
+            label="Grid Summary",
+            icon=sac.BsIcon(name="diagram-3", size=20),
+            align="center",
+            size="md",
+            color="orange",
+        )
+
+        df = netanalyser.graph_summary()
+
+        sections = st.columns(2)
+
+        # ======== BASE STRUCTURE =================
+        with sections[0]:
+            sac.divider(
+                label="Base Structure", align="center", size="sm", variant="dotted"
+            )
+
+            cols = st.columns([2.5, 1.5, 2.5])
+            with cols[0]:
+                div = st.columns([0.5, 0.5, 1.5])
+                with div[0]:
+                    st.number_input(
+                        "N nodes",
+                        value=int(df["n_nodes"].iloc[0]),
+                        disabled=True,
+                        help=METRIC_INFO["n_nodes"],
+                    )
+
+                with div[1]:
+                    st.number_input(
+                        "N edges",
+                        value=int(df["n_edges"].iloc[0]),
+                        disabled=True,
+                        help=METRIC_INFO["n_edges"],
+                    )
+
+                with div[2]:
+                    st.number_input(
+                        "N connected components",
+                        value=int(df["n_components"].iloc[0]),
+                        disabled=True,
+                        help=METRIC_INFO["n_components"],
+                    )
+
+            # Feature chips (Directed / Multigraph / Connected)
+            active = []
+            for col in ["is_directed", "is_multigraph", "is_connected"]:
+                x = df[col].iloc[0]
+                active.append(False if pd.isna(x) else bool(x))
+
+            index = [i for i, v in enumerate(active) if v]
+
+            with cols[1]:
+                sac.chip(
+                    items=[
+                        sac.ChipItem(label="Directed"),
+                        sac.ChipItem(label="Multigraph"),
+                        sac.ChipItem(label="Connected"),
+                    ],
+                    label="Graph features",
+                    index=index,
+                    align="center",
+                    radius="md",
+                    multiple=True,
+                    variant="light",
+                    direction="vertical",
+                )
+                # Piccola caption di supporto (SAC non ha help=)
+                cols[2].caption(
+                    f"- Directed: {METRIC_INFO['is_directed']}\n- Multigraph: {METRIC_INFO['is_multigraph']}\n- Connected: {METRIC_INFO['is_connected']}"
+                )
+
+            cols[0].slider(
+                "Graph density",
+                min_value=0.0,
+                max_value=1.0,
+                value=float(df["density"].iloc[0]),
+                disabled=True,
+                help=METRIC_INFO["density"],
+            )
+
+        with sections[1]:
+            # ======== DEGREE STATISTICS =================
+            sac.divider(
+                label="Degree statistics", align="center", size="sm", variant="dotted"
+            )
+            cols = st.columns(2)
+
+            cols[0].slider(
+                "Average degree",
+                min_value=0.0,
+                max_value=float(max(0, df["n_nodes"].iloc[0] - 1)),
+                value=float(df["avg_degree"].iloc[0]),
+                disabled=True,
+                help=METRIC_INFO["avg_degree"],
+            )
+
+            cols[1].slider(
+                "Assortativity (degree)",
+                min_value=-1.0,
+                max_value=1.0,
+                value=float(df["assortativity_degree"].iloc[0]),
+                disabled=True,
+                help=METRIC_INFO["assortativity_degree"],
+            )
+
+            # ======== CLUSTERING AND LOCAL COHESION =================
+            sac.divider(
+                label="Clustering and local cohesion",
+                align="center",
+                size="sm",
+                variant="dotted",
+            )
+            cols = st.columns(2)
+
+            cols[0].slider(
+                "Average clustering",
+                min_value=0.0,
+                max_value=1.0,
+                value=float(df["avg_clustering"].iloc[0]),
+                disabled=True,
+                help=METRIC_INFO["avg_clustering"],
+            )
+
+            cols[1].slider(
+                "Transitivity",
+                min_value=0.0,
+                max_value=1.0,
+                value=float(df["transitivity"].iloc[0]),
+                disabled=True,
+                help=METRIC_INFO["transitivity"],
+            )
+
+        # ======== DISTANCE & CONNECTIVITY =================
+        sac.divider(
+            label="Distance and connectivity",
+            align="center",
+            size="sm",
+            variant="dotted",
+        )
+        cols = st.columns([1, 1, 3, 1, 1, 1])
+
+        cols[0].number_input(
+            "Average shortest path",
+            value=float(df["avg_shortest_path"].iloc[0]),
+            step=0.01,
+            format="%.2f",
+            disabled=True,
+            help=METRIC_INFO["avg_shortest_path"],
+        )
+
+        cols[1].number_input(
+            "Diameter",
+            value=int(df["diameter"].iloc[0]),
+            disabled=True,
+            help=METRIC_INFO["diameter"],
+        )
+
+        cols[2].slider(
+            "Global efficiency",
+            min_value=0.0,
+            max_value=1.0,
+            value=float(df["global_efficiency"].iloc[0]),
+            disabled=True,
+            help=METRIC_INFO["global_efficiency"],
+        )
+
+        cols[3].number_input(
+            "Algebraic connectivity",
+            value=float(df["algebraic_connectivity"].iloc[0]),
+            step=0.01,
+            format="%.3f",
+            disabled=True,
+            help=METRIC_INFO["algebraic_connectivity"],
+        )
+
+        cols[4].number_input(
+            "Node connectivity",
+            value=int(df["node_connectivity"].iloc[0]),
+            disabled=True,
+            help=METRIC_INFO["node_connectivity"],
+        )
+
+        cols[5].number_input(
+            "Edge connectivity",
+            value=int(df["edge_connectivity"].iloc[0]),
+            disabled=True,
+            help=METRIC_INFO["edge_connectivity"],
+        )
+
+        # ======== CENTRALITIES =================
+        sac.divider(label="Centrality", align="center", size="sm", variant="dotted")
+        cols = st.columns(4)
+
+        cols[0].slider(
+            "Average degree centrality",
+            min_value=0.0,
+            max_value=1.0,
+            value=float(df["centrality_degree_avg"].iloc[0]),
+            disabled=True,
+            help=METRIC_INFO["centrality_degree_avg"],
+        )
+
+        cols[1].slider(
+            "Average betweenness centrality",
+            min_value=0.0,
+            max_value=1.0,
+            value=float(df["centrality_betweenness_avg"].iloc[0]),
+            disabled=True,
+            help=METRIC_INFO["centrality_betweenness_avg"],
+        )
+
+        cols[2].slider(
+            "Average closeness centrality",
+            min_value=0.0,
+            max_value=1.0,
+            value=float(df["centrality_closeness_avg"].iloc[0]),
+            disabled=True,
+            help=METRIC_INFO["centrality_closeness_avg"],
+        )
+
+        cols[3].slider(
+            "Average eigenvector centrality",
+            min_value=0.0,
+            max_value=1.0,
+            value=float(df["centrality_eigenvector_avg"].iloc[0]),
+            disabled=True,
+            help=METRIC_INFO["centrality_eigenvector_avg"],
         )
 
     # * =========================================================
