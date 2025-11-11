@@ -644,8 +644,17 @@ class GridManager(Page):
 
         return changed
 
-    def render_analysis(self):
+    def render_analysis(self) -> None:
+        """
+        Render the analysis UI:
+          - Elements: per-element analytics (seasonal/time plots)
+          - Grid: Complex Network Analysis (CNA) with physical or extended graph
+          - Time & Faults: CNA across time and scenarios (to be implemented)
+        """
 
+        # ==============================
+        # 0) STEP NAVIGATION
+        # ==============================
         index = sac.steps(
             items=[
                 sac.StepsItem(
@@ -668,48 +677,374 @@ class GridManager(Page):
             return_index=True,
             index=1,
         )
+
+        # ==============================
+        # 1) ELEMENT-LEVEL ANALYSIS
+        # ==============================
         if index == 0:
             path: Path = self.grid_file.parent / "simulation.csv"
-            if path.exists():
-                kwargs, meta = build_sac_tree_from_bus_df(
-                    self.grid.summarize_buses(),
-                    bus_name_col="name",
-                    elements_col="elements",
-                    net=self.grid.net,
-                    childrend_disabled=False,
-                    with_meta=True,
-                )
-                selected = sac.tree(key="analysis_tree", **kwargs)
-                picked = resolve_tree_selection(
-                    selected, meta, return_index=kwargs["return_index"]
-                )
-                if picked:
-                    etype, eid = picked
-                    # st.write(f"Selected: {etype} #{eid}")
-                    analyser = PlantAnalyser(self.grid_file.parent)
-                    periodic_report: pd.DataFrame = analyser.periodic_report(
-                        etype=etype, idx=eid
-                    )
-                    if periodic_report is None or periodic_report.empty:
-                        st.warning("No data available for the selected element")
-                    else:
-                        plots.seasonal_plot(periodic_report, "plant_performance")
-                    numeric = analyser.numeric_dataframe(etype=etype, idx=eid)
-                    if numeric is None or numeric.empty:
-                        st.warning("No numeric data available for the selected element")
-                    else:
-                        plots.time_plot(numeric, page="plant_performance")
-                else:
-                    st.write("No valid selection")
-
-            else:
+            if not path.exists():
                 st.warning("⚠️ Simulation not performed")
-        elif index == 1:
-            include_elements = st.toggle("Include elements as nodes", value=False)
-            netanalyser = NetworkAnalyser(self.grid.net, extended=include_elements)
-            # st.warning("Not performed yet")
+                return
+
+            # -- Build tree and resolve selection
+            kwargs, meta = build_sac_tree_from_bus_df(
+                self.grid.summarize_buses(),
+                bus_name_col="name",
+                elements_col="elements",
+                net=self.grid.net,
+                childrend_disabled=False,
+                with_meta=True,
+            )
+            selected = sac.tree(key="analysis_tree", **kwargs)
+            picked = resolve_tree_selection(
+                selected, meta, return_index=kwargs["return_index"]
+            )
+
+            if not picked:
+                st.write("No valid selection")
+                return
+
+            etype, eid = picked
+            analyser = PlantAnalyser(self.grid_file.parent)
+
+            # -- Seasonal plot
+            periodic_report: pd.DataFrame = analyser.periodic_report(
+                etype=etype, idx=eid
+            )
+            if periodic_report is None or periodic_report.empty:
+                st.warning("No data available for the selected element")
+            else:
+                plots.seasonal_plot(periodic_report, "plant_performance")
+
+            # -- Time series plot
+            numeric = analyser.numeric_dataframe(etype=etype, idx=eid)
+            if numeric is None or numeric.empty:
+                st.warning("No numeric data available for the selected element")
+            else:
+                plots.time_plot(numeric, page="plant_performance")
+            return
+
+        # ==============================
+        # 2) GRID-LEVEL CNA
+        # ==============================
+        if index == 1:
+            # ---------- Centralized INFO dicts ----------
+            EXT_INFO_DICT: Dict[str, str] = {
+                "respect_switches": (
+                    "If True, bus↔bus edges implied by elements are NOT added when a related switch is open. "
+                    "Same semantics as pandapower.topology.create_nxgraph(..., respect_switches=True)."
+                ),
+                "keep_bus_bus_edges": (
+                    "If True, keep direct bus↔bus edges for two-terminal elements (line/trafo/impedance/dcline). "
+                    "If False, represent those elements only as element-nodes connected to their terminal buses."
+                ),
+                "add_element_nodes_for_2w": (
+                    "If True, add a node for each two-terminal element (line/trafo/impedance/dcline) and connect it to both terminal buses."
+                ),
+                "add_element_nodes_for_3w": (
+                    "If True, add a node for each three-winding transformer (trafo3w) and connect it to hv/mv/lv buses."
+                ),
+                "element_node_prefix": (
+                    "Optional text prefix used in element-node names (e.g. 'el_'). If empty, names are generated as '<etype>_<idx>'."
+                ),
+            }
+            PHYS_INFO_DICT: Dict[str, str] = {
+                "respect_switches": "Respect open switches (line/trafo/bus) → no edge is added across an open switch.",
+                "include_lines": "Whether (or which) AC lines (net.line) are converted to edges.",
+                "include_impedances": "Whether (or which) per-unit impedances (net.impedance) are converted to edges.",
+                "include_tcsc": "Whether (or which) TCSC elements (net.tcsc) are converted to edges.",
+                "include_vsc": "Whether (or which) VSC elements (net.vsc) are converted to edges.",
+                "include_line_dc": "Whether (or which) DC line elements (net.line_dc) are converted to edges.",
+                "include_dclines": "Whether (or which) DC link elements (net.dcline) are converted to edges.",
+                "include_trafos": "Whether (or which) two-winding transformers (net.trafo) are converted to edges.",
+                "include_trafo3ws": "Whether (or which) three-winding transformers (net.trafo3w) are converted to edges.",
+                "nogobuses": "Bus indices that are excluded from the graph.",
+                "notravbuses": "Buses whose connected lines are not considered in the graph.",
+                "multi": "If True, create a MultiGraph (parallel edges allowed). Otherwise, a simple Graph.",
+                "calc_branch_impedances": "Compute branch impedances and add them as edge weights (Ohm or p.u.). DC Lines considered infinite.",
+                "branch_impedance_unit": "Unit for branch impedance when enabled: 'ohm' or 'pu'.",
+                "include_out_of_service": "Include out-of-service buses in the NetworkX graph.",
+            }
+
+            # ---------- Small helpers ----------
+            def _labelize(key: str) -> str:
+                return key.replace("_", " ").capitalize()
+
+            def _extended_param_popovers(
+                defaults: Optional[Dict[str, Any]] = None, columns: int = 3
+            ) -> Dict[str, Any]:
+                """Render popovers for create_extended_graph parameters."""
+                defaults = defaults or {}
+                PARAM_SPECS: Dict[str, Tuple[Callable, Dict[str, Any]]] = {
+                    "respect_switches": (
+                        st.toggle,
+                        {
+                            "label": _labelize("respect_switches"),
+                            "value": defaults.get("respect_switches", True),
+                            "help": EXT_INFO_DICT["respect_switches"],
+                        },
+                    ),
+                    "keep_bus_bus_edges": (
+                        st.toggle,
+                        {
+                            "label": _labelize("keep_bus_bus_edges"),
+                            "value": defaults.get("keep_bus_bus_edges", True),
+                            "help": EXT_INFO_DICT["keep_bus_bus_edges"],
+                        },
+                    ),
+                    "add_element_nodes_for_2w": (
+                        st.toggle,
+                        {
+                            "label": _labelize("add_element_nodes_for_2w"),
+                            "value": defaults.get("add_element_nodes_for_2w", False),
+                            "help": EXT_INFO_DICT["add_element_nodes_for_2w"],
+                        },
+                    ),
+                    "add_element_nodes_for_3w": (
+                        st.toggle,
+                        {
+                            "label": _labelize("add_element_nodes_for_3w"),
+                            "value": defaults.get("add_element_nodes_for_3w", False),
+                            "help": EXT_INFO_DICT["add_element_nodes_for_3w"],
+                        },
+                    ),
+                    "element_node_prefix": (
+                        st.text_input,
+                        {
+                            "label": _labelize("element_node_prefix"),
+                            "value": defaults.get("element_node_prefix", ""),
+                            "placeholder": "e.g. el_",
+                            "help": EXT_INFO_DICT["element_node_prefix"],
+                        },
+                    ),
+                }
+                cols = st.columns(columns)
+                values: Dict[str, Any] = {}
+                for i, (param, (widget_fn, kwargs)) in enumerate(PARAM_SPECS.items()):
+                    col = cols[i % columns]
+                    with col:
+                        title = kwargs.get("label", _labelize(param))
+                        with st.popover(title, use_container_width=True):
+                            wkwargs = dict(kwargs)
+                            wkwargs["key"] = f"extgraph_{param}"
+                            values[param] = widget_fn(**wkwargs)
+                # Normalize empty prefix to None
+                prefix = values.get("element_node_prefix", "")
+                values["element_node_prefix"] = (
+                    prefix if (isinstance(prefix, str) and prefix.strip()) else None
+                )
+                return values
+
+            def _physical_param_popovers(
+                bus_options: Optional[List[int]] = None,
+                defaults: Optional[Dict[str, Any]] = None,
+                columns: int = 3,
+            ) -> Dict[str, Any]:
+                """Render popovers for pandapower.create_nxgraph parameters."""
+                bus_options = bus_options or []
+                defaults = defaults or {}
+                PARAM_SPECS: Dict[str, Tuple[Callable, Dict[str, Any]]] = {
+                    "respect_switches": (
+                        st.toggle,
+                        {
+                            "label": _labelize("respect_switches"),
+                            "value": defaults.get("respect_switches", True),
+                            "help": PHYS_INFO_DICT["respect_switches"],
+                        },
+                    ),
+                    "include_lines": (
+                        st.toggle,
+                        {
+                            "label": _labelize("include_lines"),
+                            "value": defaults.get("include_lines", True),
+                            "help": PHYS_INFO_DICT["include_lines"],
+                        },
+                    ),
+                    "include_trafos": (
+                        st.toggle,
+                        {
+                            "label": _labelize("include_trafos"),
+                            "value": defaults.get("include_trafos", True),
+                            "help": PHYS_INFO_DICT["include_trafos"],
+                        },
+                    ),
+                    "include_trafo3ws": (
+                        st.toggle,
+                        {
+                            "label": _labelize("include_trafo3ws"),
+                            "value": defaults.get("include_trafo3ws", True),
+                            "help": PHYS_INFO_DICT["include_trafo3ws"],
+                        },
+                    ),
+                    "include_impedances": (
+                        st.toggle,
+                        {
+                            "label": _labelize("include_impedances"),
+                            "value": defaults.get("include_impedances", True),
+                            "help": PHYS_INFO_DICT["include_impedances"],
+                        },
+                    ),
+                    "include_tcsc": (
+                        st.toggle,
+                        {
+                            "label": _labelize("include_tcsc"),
+                            "value": defaults.get("include_tcsc", True),
+                            "help": PHYS_INFO_DICT["include_tcsc"],
+                        },
+                    ),
+                    "include_vsc": (
+                        st.toggle,
+                        {
+                            "label": _labelize("include_vsc"),
+                            "value": defaults.get("include_vsc", True),
+                            "help": PHYS_INFO_DICT["include_vsc"],
+                        },
+                    ),
+                    "include_line_dc": (
+                        st.toggle,
+                        {
+                            "label": _labelize("include_line_dc"),
+                            "value": defaults.get("include_line_dc", True),
+                            "help": PHYS_INFO_DICT["include_line_dc"],
+                        },
+                    ),
+                    "include_dclines": (
+                        st.toggle,
+                        {
+                            "label": _labelize("include_dclines"),
+                            "value": defaults.get("include_dclines", True),
+                            "help": PHYS_INFO_DICT["include_dclines"],
+                        },
+                    ),
+                    "multi": (
+                        st.toggle,
+                        {
+                            "label": _labelize("multi"),
+                            "value": defaults.get("multi", True),
+                            "help": PHYS_INFO_DICT["multi"],
+                        },
+                    ),
+                    "calc_branch_impedances": (
+                        st.toggle,
+                        {
+                            "label": _labelize("calc_branch_impedances"),
+                            "value": defaults.get("calc_branch_impedances", False),
+                            "help": PHYS_INFO_DICT["calc_branch_impedances"],
+                        },
+                    ),
+                    "include_out_of_service": (
+                        st.toggle,
+                        {
+                            "label": _labelize("include_out_of_service"),
+                            "value": defaults.get("include_out_of_service", False),
+                            "help": PHYS_INFO_DICT["include_out_of_service"],
+                        },
+                    ),
+                    "branch_impedance_unit": (
+                        st.selectbox,
+                        {
+                            "label": _labelize("branch_impedance_unit"),
+                            "options": ["ohm", "pu"],
+                            "index": (
+                                0
+                                if defaults.get("branch_impedance_unit", "ohm") == "ohm"
+                                else 1
+                            ),
+                            "help": PHYS_INFO_DICT["branch_impedance_unit"],
+                        },
+                    ),
+                    "nogobuses": (
+                        st.multiselect,
+                        {
+                            "label": _labelize("nogobuses"),
+                            "options": bus_options,
+                            "default": defaults.get("nogobuses", []),
+                            "help": PHYS_INFO_DICT["nogobuses"],
+                        },
+                    ),
+                    "notravbuses": (
+                        st.multiselect,
+                        {
+                            "label": _labelize("notravbuses"),
+                            "options": bus_options,
+                            "default": defaults.get("notravbuses", []),
+                            "help": PHYS_INFO_DICT["notravbuses"],
+                        },
+                    ),
+                }
+                cols = st.columns(columns)
+                values: Dict[str, Any] = {}
+                for i, (param_name, (widget_fn, kwargs)) in enumerate(
+                    PARAM_SPECS.items()
+                ):
+                    col = cols[i % columns]
+                    with col:
+                        title = kwargs.get("label", _labelize(param_name))
+                        with st.popover(title, use_container_width=True):
+                            wkwargs = dict(kwargs)
+                            wkwargs["key"] = f"nxgraph_{param_name}"
+                            values[param_name] = widget_fn(**wkwargs)
+                return values
+
+            # ---------- Settings popover + graph creation ----------
+            with st.popover("Network Topology settings", icon="⚙️"):
+                include_elements = st.toggle("Include elements as nodes", value=False)
+                st.divider()
+
+                netanalyser = None
+                if include_elements:
+                    # Extended graph flags
+                    st.info("All elements are included as nodes in the graph.")
+                    ext_flags = _extended_param_popovers(
+                        defaults={
+                            "respect_switches": True,
+                            "keep_bus_bus_edges": True,
+                            "add_element_nodes_for_2w": False,
+                            "add_element_nodes_for_3w": False,
+                            "element_node_prefix": "el_",
+                        },
+                        columns=3,
+                    )
+                    netanalyser = NetworkAnalyser(
+                        self.grid.net,
+                        extended=True,
+                        **{
+                            "respect_switches_ext": ext_flags["respect_switches"],
+                            "keep_bus_bus_edges": ext_flags["keep_bus_bus_edges"],
+                            "add_element_nodes_for_2w": ext_flags[
+                                "add_element_nodes_for_2w"
+                            ],
+                            "add_element_nodes_for_3w": ext_flags[
+                                "add_element_nodes_for_3w"
+                            ],
+                            "element_node_prefix": ext_flags["element_node_prefix"],
+                        },
+                    )
+                else:
+                    # Physical graph flags
+                    bus_options = list(self.grid.net.bus.index)
+                    defaults = {
+                        "respect_switches": True,
+                        "include_lines": True,
+                        "include_trafos": True,
+                        "include_trafo3ws": True,
+                        "include_impedances": True,
+                        "calc_branch_impedances": False,
+                        "branch_impedance_unit": "ohm",
+                    }
+                    flags = _physical_param_popovers(
+                        bus_options=bus_options, defaults=defaults, columns=3
+                    )
+                    netanalyser = NetworkAnalyser(
+                        self.grid.net, extended=False, **flags
+                    )
+
+            # ---------- Summary cards ----------
             with st.expander(" ", expanded=True):
                 self.grid_summary(netanalyser)
+
+            # ---------- Raw frames (only for physical graph where edges are bus–bus) ----------
             if not include_elements:
                 divs = st.columns([2, 3])
                 with divs[0].expander(" ", expanded=True):
@@ -731,6 +1066,7 @@ class GridManager(Page):
                     )
                     st.dataframe(netanalyser.nodes_frame())
 
+            # ---------- Graphs ----------
             sac.divider(
                 label="Graphs",
                 icon=sac.BsIcon(name="file-bar-graph", size=20),
@@ -738,7 +1074,8 @@ class GridManager(Page):
                 size="md",
                 color="orange",
             )
-            graph = sac.segmented(
+
+            graph_idx = sac.segmented(
                 items=[
                     sac.SegmentedItem(label="grade histo", icon="bar-chart-fill"),
                     sac.SegmentedItem(label="CCDF log-log", icon="graph-up"),
@@ -750,7 +1087,7 @@ class GridManager(Page):
                 index=0,
             )
             st.plotly_chart(
-                netanalyser.fig_degree_distribution(loglog_ccdf=bool(graph)),
+                netanalyser.fig_degree_distribution(loglog_ccdf=bool(graph_idx)),
                 use_container_width=True,
             )
             st.divider()
@@ -765,9 +1102,12 @@ class GridManager(Page):
             cols[1].plotly_chart(
                 netanalyser.fig_distance_heatmap(), use_container_width=True
             )
+            return
 
-        else:
-            st.warning("Not implemented yet")
+        # ==============================
+        # 3) TIME & FAULTS (to be implemented)
+        # ==============================
+        st.warning("Not implemented yet")
 
     def render_data(self):
         path: Path = self.grid_file.parent / "simulation.csv"

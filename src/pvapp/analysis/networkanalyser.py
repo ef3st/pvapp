@@ -1,4 +1,4 @@
-from typing import Optional, Iterable, List, Dict, Any
+from typing import Optional, Iterable, List, Dict, Any, Sequence, Union
 import math
 import networkx as nx
 import pandas as pd
@@ -12,46 +12,135 @@ import plotly.graph_objects as go
 import plotly.express as px
 
 
+BoolOrIndex = Union[bool, int, Sequence[int]]
+
+
 class NetworkAnalyser:
     """
-    Utility class to load and analyze network properties
+    Utility class to construct and analyse a pandapower network as a NetworkX graph.
 
-    Attributes:
-        data (Optional[pd.DataFrame]): Loaded network simulation results (indexed by timestamp).
-        network (Optional[str]): Placeholder for network metadata (not yet implemented).
+    It supports two modes:
+      1. Physical bus–bus graph via `pandapower.topology.create_nxgraph`
+      2. Extended bipartite graph via `self.create_extended_graph`, which includes element-nodes.
 
-    Methods:
-        graph_exploration: returns a pandas.DataFrame with "nodes", "edges"
+    Parameters
+    ----------
+    grid : pandapowerNet
+        The pandapower network to analyse.
+    extended : bool, default False
+        If True, build a custom “extended” graph (bus + elements as nodes).
+        If False, build a physical bus–bus graph via pandapower.topology.create_nxgraph().
+
+    # === Physical graph (create_nxgraph) parameters ===
+    respect_switches : bool, default True
+        True → open switches are respected (no edge); False → ignore switch states.
+    include_lines, include_impedances, include_tcsc, include_vsc, include_line_dc,
+    include_dclines, include_trafos, include_trafo3ws : bool | int | list[int], default True
+        Flags determining which elements are converted to edges.
+    nogobuses, notravbuses : int | list[int] | None, default None
+        Bus indices or lists that are ignored when building the graph.
+    multi : bool, default True
+        Build a MultiGraph (allows multiple parallel edges) if True.
+    calc_branch_impedances : bool, default False
+        If True, compute branch impedances and add as weights.
+    branch_impedance_unit : {"ohm", "pu"}, default "ohm"
+        Unit for impedance calculation.
+    include_out_of_service : bool, default False
+        Whether to include out-of-service buses in the graph.
+
+    # === Extended graph (create_extended_graph) parameters ===
+    respect_switches_ext : bool, default True
+        Same as `respect_switches` but for extended graph logic.
+    keep_bus_bus_edges : bool, default True
+        Keep direct bus↔bus edges for two-terminal elements.
+    add_element_nodes_for_2w : bool, default False
+        Add nodes for two-terminal elements (lines, trafos, etc.).
+    add_element_nodes_for_3w : bool, default False
+        Add nodes for three-winding transformers.
+    element_node_prefix : str | None, default None
+        Optional prefix for element-node names (e.g. "el_").
     """
 
-    # * =========================================================
-    # *                      LIFECYCLE
-    # * =========================================================
     def __init__(
-        self, grid: pandapowerNet, respect_switch: bool = True, extended: bool = False
+        self,
+        grid: pandapowerNet,
+        extended: bool = False,
+        *,
+        # --- create_nxgraph flags (physical) ---
+        respect_switches: bool = True,
+        include_lines: BoolOrIndex = True,
+        include_impedances: BoolOrIndex = True,
+        include_tcsc: BoolOrIndex = True,
+        include_vsc: BoolOrIndex = True,
+        include_line_dc: BoolOrIndex = True,
+        include_dclines: BoolOrIndex = True,
+        include_trafos: BoolOrIndex = True,
+        include_trafo3ws: BoolOrIndex = True,
+        nogobuses: Optional[Union[int, Sequence[int]]] = None,
+        notravbuses: Optional[Union[int, Sequence[int]]] = None,
+        multi: bool = True,
+        calc_branch_impedances: bool = False,
+        branch_impedance_unit: str = "ohm",
+        include_out_of_service: bool = False,
+        # --- create_extended_graph flags ---
+        respect_switches_ext: bool = True,
+        keep_bus_bus_edges: bool = True,
+        add_element_nodes_for_2w: bool = False,
+        add_element_nodes_for_3w: bool = False,
+        element_node_prefix: Optional[str] = None,
     ) -> None:
-        """
-        Load network simulation results from `network_simulation.csv` exported by `NetworkSimulationResults`.
 
-        Args:
-            subfolder (Path): Folder containing the `network_simulation.csv` file.
-        """
         self.logger = get_logger("pvapp")
 
+        # Validate type
         if not (grid is not None and isinstance(grid, pandapowerNet)):
             self.logger.error(
-                f"[NetworkAnalyser] self.grid must be pandapowerNet instead of {type(grid).__name__}"
+                f"[NetworkAnalyser] grid must be pandapowerNet instead of {type(grid).__name__}"
             )
             raise TypeError
-        self.grid: nx.Graph = grid
+
+        self.grid: pandapowerNet = grid
+
+        # === Extended mode ===
         if extended:
+            self.logger.info("[NetworkAnalyser] Building extended graph...")
             self.graph: Optional[nx.Graph] = self.create_extended_graph(
-                self.grid, respect_switches=respect_switch
+                self.grid,
+                respect_switches=respect_switches_ext,
+                keep_bus_bus_edges=keep_bus_bus_edges,
+                add_element_nodes_for_2w=add_element_nodes_for_2w,
+                add_element_nodes_for_3w=add_element_nodes_for_3w,
+                element_node_prefix=element_node_prefix,
             )
+
+        # === Physical (pandapower) mode ===
         else:
-            self.graph: Optional[nx.Graph] = top.create_nxgraph(
-                self.grid, respect_switches=respect_switch
+            self.logger.info(
+                "[NetworkAnalyser] Building physical graph via pandapower..."
             )
+            self.graph: Optional[nx.Graph] = top.create_nxgraph(
+                self.grid,
+                respect_switches=respect_switches,
+                include_lines=include_lines,
+                include_impedances=include_impedances,
+                include_tcsc=include_tcsc,
+                include_vsc=include_vsc,
+                include_line_dc=include_line_dc,
+                include_dclines=include_dclines,
+                include_trafos=include_trafos,
+                include_trafo3ws=include_trafo3ws,
+                nogobuses=nogobuses,
+                notravbuses=notravbuses,
+                multi=multi,
+                calc_branch_impedances=calc_branch_impedances,
+                branch_impedance_unit=branch_impedance_unit,
+                include_out_of_service=include_out_of_service,
+            )
+
+        self.logger.info(
+            f"[NetworkAnalyser] Graph built: {self.graph.number_of_nodes()} nodes, "
+            f"{self.graph.number_of_edges()} edges."
+        )
 
     def create_extended_graph(
         self,

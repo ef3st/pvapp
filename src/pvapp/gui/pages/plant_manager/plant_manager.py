@@ -147,7 +147,7 @@ class PlantManager(Page):
     # * =========================================================
     # *                 TOP-LEVEL PAGE RENDERING
     # * =========================================================
-    def render(self, tab_index: int = 0) -> None:
+    def render(self, tab_index: int = 2) -> None:  #  DEFAULT TAB INDEX SET TO 1 (GRID)
         """Render the full Plant Manager page."""
         sac.alert(
             self.T("title"),
@@ -206,7 +206,7 @@ class PlantManager(Page):
                 variant="outline",
                 return_index=True,
                 key="display_tab",
-                index=tab_index,
+                index=tab_index,  # Set default tab index (Analysis)
             )
 
         # Sum-up switches: show scheme / show description
@@ -241,6 +241,7 @@ class PlantManager(Page):
                     align="center",
                     return_index=True,
                     color="orange",
+                    index=1,  # Default to "Analysis" view
                 )
 
         # Main content region
@@ -448,7 +449,7 @@ class PlantManager(Page):
             if description:
                 self.grid_manager.get_description()
 
-    def show_display(self, tab: int = 0, display: int = 0) -> None:
+    def show_display(self, tab: int = 0, display: int = 1) -> None:
         """
         Dispatch rendering to the selected manager and view.
 
