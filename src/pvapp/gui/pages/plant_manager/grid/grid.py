@@ -663,14 +663,14 @@ class GridManager(Page):
                     description="select a grid element",
                 ),
                 sac.StepsItem(
-                    title="Grid",
-                    subtitle="Complex Network analyser",
-                    description="use CNA to study the grid",
+                    title="Topological Analysis",
+                    subtitle="Study grid structure",
+                    description="use CNA to study how grid is connected",
                 ),
                 sac.StepsItem(
-                    title="Time & Faults",
-                    subtitle="CNA in different times and fault situations",
-                    description="check the grid status in different status",
+                    title="Dynamic grid study",
+                    subtitle="How energy flows and disturbances propagate",
+                    description="Study the network as electical dynamic system with CNA",
                 ),
             ],
             dot=True,
@@ -988,7 +988,8 @@ class GridManager(Page):
                 return values
 
             # ---------- Settings popover + graph creation ----------
-            with st.popover("Network Topology settings", icon="⚙️"):
+            settings_col = st.columns([1, 5, 9])
+            with settings_col[1].popover("Network Topology settings", icon="⚙️"):
                 include_elements = st.toggle("Include elements as nodes", value=False)
                 st.divider()
 
@@ -1039,15 +1040,23 @@ class GridManager(Page):
                     netanalyser = NetworkAnalyser(
                         self.grid.net, extended=False, **flags
                     )
-
+            with settings_col[0].popover("📈"):
+                self.create_grid_graph(netanalyser._simple_graph())
             # ---------- Summary cards ----------
+            sac.divider(
+                label="Grid Summary",
+                icon=sac.BsIcon(name="diagram-3", size=20),
+                align="center",
+                size="md",
+                color="orange",
+            )
             with st.expander(" ", expanded=True):
                 self.grid_summary(netanalyser)
 
             # ---------- Raw frames (only for physical graph where edges are bus–bus) ----------
             if not include_elements:
                 divs = st.columns([2, 3])
-                with divs[0].expander(" ", expanded=True):
+                with divs[0]:
                     sac.divider(
                         label="Edge frame",
                         icon=sac.BsIcon(name="arrow-left-right", size=20),
@@ -1055,8 +1064,9 @@ class GridManager(Page):
                         size="md",
                         color="orange",
                     )
-                    st.dataframe(netanalyser.edges_frame())
-                with divs[1].expander(" ", expanded=True):
+                    with st.expander(" ", expanded=True):
+                        st.dataframe(netanalyser.edges_frame())
+                with divs[1]:
                     sac.divider(
                         label="Nodes frame",
                         icon=sac.BsIcon(name="crosshair", size=20),
@@ -1064,7 +1074,8 @@ class GridManager(Page):
                         size="md",
                         color="orange",
                     )
-                    st.dataframe(netanalyser.nodes_frame())
+                    with st.expander(" ", expanded=True):
+                        st.dataframe(netanalyser.nodes_frame())
 
             # ---------- Graphs ----------
             sac.divider(
@@ -1107,7 +1118,17 @@ class GridManager(Page):
         # ==============================
         # 3) TIME & FAULTS (to be implemented)
         # ==============================
-        st.warning("Not implemented yet")
+        if index == 2:
+            netanalyser = NetworkAnalyser(self.grid.net, extended=False)
+            path: Path = self.grid_file.parent / "simulation.csv"
+            if path.exists():
+                analyser = PlantAnalyser(self.grid_file.parent)
+                sim_df = analyser.grid
+            else:
+                st.warning("⚠️ Simulation not performed")
+            df = netanalyser.physical_cna_from_df(sim_df)
+            st.dataframe(df)
+            st.plotly_chart(netanalyser.fig_physical_metrics_over_time(df))
 
     def render_data(self):
         path: Path = self.grid_file.parent / "simulation.csv"
@@ -1121,22 +1142,24 @@ class GridManager(Page):
     # *                      SUMMARIES
     # * =========================================================
     def get_scheme(self):
-        # import pandapower.plotting.plotly as pplotly
+        G = NetworkAnalyser(self.grid.net, extended=True)._simple_graph()
+        self.create_grid_graph(G)
 
-        # fig = pplotly.simple_plotly(
-        #     self.grid.net,
-        #     on_map=False,
-        #     respect_switches=True,
-        #     showlegend=True,
-        #     auto_open=False,
-        # )
-        # st.plotly_chart(fig)
+    def get_description(self) -> None:
+        """Show a compact textual resume of the grid."""
+        sac.divider("Grid Resume", align="center")
+        st.text_area(
+            "text_area",
+            value=str(self.grid.net),
+            label_visibility="collapsed",
+            disabled=True,
+            height=153,
+        )
+
+    def create_grid_graph(self, G: NetworkAnalyser) -> NetworkAnalyser:
         import plotly.graph_objects as go
-
-        # from analysis.networkanalyser import NetworkAnalyser
         import networkx as nx
 
-        G = NetworkAnalyser(self.grid.net, extended=True)._simple_graph()
         # Archi
         pos = nx.spring_layout(G, seed=42)
 
@@ -1188,17 +1211,6 @@ class GridManager(Page):
         # Mostra in Streamlit
         st.plotly_chart(fig, use_container_width=True)
 
-    def get_description(self) -> None:
-        """Show a compact textual resume of the grid."""
-        sac.divider("Grid Resume", align="center")
-        st.text_area(
-            "text_area",
-            value=str(self.grid.net),
-            label_visibility="collapsed",
-            disabled=True,
-            height=153,
-        )
-
     def grid_summary(self, netanalyser: NetworkAnalyser) -> None:
         """Show a tabular summary of the grid elements."""
         import streamlit as st
@@ -1229,14 +1241,6 @@ class GridManager(Page):
             "centrality_eigenvector_avg": "Mean eigenvector centrality (0..1): importance from connections to important nodes.",
             "features_group": "Structural flags of the graph.",
         }
-
-        sac.divider(
-            label="Grid Summary",
-            icon=sac.BsIcon(name="diagram-3", size=20),
-            align="center",
-            size="md",
-            color="orange",
-        )
 
         df = netanalyser.graph_summary()
 

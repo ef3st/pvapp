@@ -1,4 +1,4 @@
-from typing import Optional, Iterable, List, Dict, Any, Sequence, Union
+from typing import Optional, Iterable, List, Dict, Any, Sequence, Union, Literal
 import math
 import networkx as nx
 import pandas as pd
@@ -890,4 +890,171 @@ class NetworkAnalyser:
             tickvals=list(range(len(nodes))),
             ticktext=[str(n) for n in nodes],
         )
+        return fig
+
+    def normalize_sim_res(
+        self, df: pd.DataFrame, sim_res: pd.DataFrame
+    ) -> pd.DataFrame:
+        import ast
+
+        # prova a interpretare ogni nome colonna come tupla Python
+        def parse_col(c):
+            try:
+                t = ast.literal_eval(c)
+                if isinstance(t, tuple) and len(t) >= 2:
+                    return t
+            except Exception:
+                pass
+            # fallback: lascia stringa "semplice" (non dovrebbe servire qui)
+            return (c,)
+
+        cols = [parse_col(c) for c in df.columns]
+        # uniforma a triple (tbl, col, idx) quando possibile
+        cols = [(str(t[0]), str(t[1]), t[2]) if len(t) == 3 else t for t in cols]
+        df.columns = pd.MultiIndex.from_tuples(cols)
+        return df
+
+    def build_digraph_from_row(
+        self, row: pd.Series, weight_mode: Literal["impedance", "power"] = "impedance"
+    ) -> nx.DiGraph:
+        """
+        TODO: pesare anche i trafo con impedenza reale in ohm, servono le basi in kV/MVA; si può aggiungere dopo.
+        """
+
+        Gd = nx.DiGraph()
+
+        # --- BUS NODES ---
+        for b in self.grid.bus.index:
+            Gd.add_node(int(b), type="bus")
+
+        # --- EDGES FROM LINES ---
+        if len(self.grid.line):
+            for idx, line in self.grid.line.iterrows():
+                fb, tb = int(line.from_bus), int(line.to_bus)
+                p_from = row.get(("res_line", "p_from_mw", idx), np.nan)
+                p_to = row.get(("res_line", "p_to_mw", idx), np.nan)
+                if np.isnan(p_from) or np.isnan(p_to):
+                    continue
+
+                if weight_mode == "impedance":
+                    # stima semplice |Z| in ohm dalla nameplate
+                    z_abs = float(line.length_km) * np.hypot(
+                        line.r_ohm_per_km, line.x_ohm_per_km
+                    )
+                    w = max(z_abs, 1e-9)
+                else:  # "power"
+                    w = float(abs(p_from)) if p_from >= 0 else float(abs(p_to))
+
+                if p_from >= 0:
+                    Gd.add_edge(
+                        fb,
+                        tb,
+                        weight=w,
+                        type="line",
+                        P=float(abs(p_from)),
+                        idx=int(idx),
+                    )
+                else:
+                    Gd.add_edge(
+                        tb, fb, weight=w, type="line", P=float(abs(p_to)), idx=int(idx)
+                    )
+
+        # --- trasformatori (usa |P| come peso di default) ---
+        if len(self.grid.trafo):
+            for idx, trafo in self.grid.trafo.iterrows():
+                hv, lv = int(trafo.hv_bus), int(trafo.lv_bus)
+                p_hv = row.get(("res_trafo", "p_hv_mw", idx), np.nan)
+                p_lv = row.get(("res_trafo", "p_lv_mw", idx), np.nan)
+                if np.isnan(p_hv) or np.isnan(p_lv):
+                    continue
+
+                w = (
+                    float(abs(p_hv)) if weight_mode == "power" else 1.0
+                )  # 1.0 = placeholder se non calcoli |Z| in ohm
+                if p_hv >= 0:
+                    Gd.add_edge(
+                        hv, lv, weight=w, type="trafo", P=float(abs(p_hv)), idx=int(idx)
+                    )
+                else:
+                    Gd.add_edge(
+                        lv, hv, weight=w, type="trafo", P=float(abs(p_lv)), idx=int(idx)
+                    )
+
+        return Gd
+
+    def physical_cna_metrics(self, Gd: nx.DiGraph) -> dict:
+        if Gd.number_of_nodes() == 0:
+            return {}
+
+        # degree direzionale
+        avg_in = (
+            float(np.mean([d for _, d in Gd.in_degree()]))
+            if Gd.number_of_nodes()
+            else 0.0
+        )
+        avg_out = (
+            float(np.mean([d for _, d in Gd.out_degree()]))
+            if Gd.number_of_nodes()
+            else 0.0
+        )
+
+        # betweenness pesata (su grafo diretto)
+        bw = nx.betweenness_centrality(Gd, weight="weight")
+        avg_bw = float(np.mean(list(bw.values()))) if bw else 0.0
+
+        # PageRank pesato
+        pr = nx.pagerank(Gd, weight="weight")
+        avg_pr = float(np.mean(list(pr.values()))) if pr else 0.0
+
+        # efficienza "topologica" (non pesata) sul non orientato
+        eff_u = nx.global_efficiency(Gd.to_undirected())
+
+        return dict(
+            n_nodes=Gd.number_of_nodes(),
+            n_edges=Gd.number_of_edges(),
+            avg_in_degree=avg_in,
+            avg_out_degree=avg_out,
+            avg_weighted_betweenness=avg_bw,
+            avg_pagerank=avg_pr,
+            global_efficiency_unweighted=eff_u,
+        )
+
+    def physical_cna_from_df(
+        self, df: pd.DataFrame, weight_mode="impedance"
+    ) -> pd.DataFrame:
+        rows = []
+        for t, row in df.iterrows():
+            Gd = self.build_digraph_from_row(row, weight_mode=weight_mode)
+            m = self.physical_cna_metrics(Gd)
+            m["time"] = t
+            rows.append(m)
+        out = pd.DataFrame(rows).set_index("time")
+        return out
+
+    def fig_physical_metrics_over_time(
+        self, df: pd.DataFrame, title="Functional CNA metrics"
+    ):
+        import plotly.express as px
+
+        keep = [
+            c
+            for c in [
+                "avg_weighted_betweenness",
+                "avg_pagerank",
+                "avg_in_degree",
+                "avg_out_degree",
+                "global_efficiency_unweighted",
+                "n_edges",
+            ]
+            if c in df.columns
+        ]
+        mdf = (
+            df[keep]
+            .reset_index()
+            .melt(id_vars="time", var_name="metric", value_name="value")
+        )
+        fig = px.line(
+            mdf, x="time", y="value", color="metric", markers=True, title=title
+        )
+        fig.update_layout(title=dict(x=0.5, xanchor="center"), legend_title="Metric")
         return fig
