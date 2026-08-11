@@ -43,7 +43,7 @@ src/pvapp_new
 PV_System_Analyser/
 
 # Pytest
-/tests
+
 .pytest_cache/
 .coverage
 coverage.xml
